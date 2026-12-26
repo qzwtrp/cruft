@@ -277,11 +277,16 @@ pub struct DupesReport {
     pub min_size: u64,
     /// Number of regular files found by the walk.
     pub files_scanned: usize,
+    /// Number of duplicate groups found, before the row limit is applied.
+    pub total_groups: usize,
     /// Duplicate groups, sorted by reclaimable space descending.
+    ///
+    /// Holds at most `limit` groups (`0` keeps all of them). The totals below
+    /// always describe the whole scan.
     pub groups: Vec<DuplicateGroup>,
     /// Total space that redundant copies occupy, in bytes.
     pub total_reclaimable: u64,
-    /// Number of redundant copies (every copy beyond the first in its group).
+    /// Number of redundant copies across all groups (every copy beyond the first).
     pub redundant_files: usize,
     /// Items that could not be counted or read.
     pub skipped: Vec<SkippedEntry>,
@@ -304,20 +309,25 @@ pub struct DupesOptions {
 ///
 /// Only an invalid root is an error; files that cannot be read or change
 /// during the scan end up in [`DupesReport::skipped`].
+///
+/// `max_depth` limits how far the walk descends, so files below that depth
+/// are neither counted nor hashed. `limit` only trims [`DupesReport::groups`];
+/// [`DupesReport::total_groups`], [`DupesReport::redundant_files`] and
+/// [`DupesReport::total_reclaimable`] always describe the whole scan.
 pub fn build_report(root: &Path, options: &DupesOptions) -> Result<DupesReport, Error> {
     scan::validate_root(root)?;
     let walk = scan::walk(
         root,
         WalkOptions {
             include_hidden: options.include_hidden,
-            max_depth: None,
+            max_depth: options.max_depth,
         },
     );
-    Ok(report_from_walk(walk, options.min_size))
+    Ok(report_from_walk(walk, options))
 }
 
 /// Runs the funnel over a finished walk.
-fn report_from_walk(walk: scan::WalkOutput, min_size: u64) -> DupesReport {
+fn report_from_walk(walk: scan::WalkOutput, options: &DupesOptions) -> DupesReport {
     let files_scanned = walk
         .entries
         .iter()
@@ -325,7 +335,7 @@ fn report_from_walk(walk: scan::WalkOutput, min_size: u64) -> DupesReport {
         .count();
     let mut skipped = walk.skipped;
 
-    let size_groups = group_by_size(&walk.entries, min_size);
+    let size_groups = group_by_size(&walk.entries, options.min_size);
     let prefix_groups = filter_by_prefix(size_groups, &mut skipped);
     let full_groups = verify_full(prefix_groups, &mut skipped);
 
@@ -347,14 +357,19 @@ fn report_from_walk(walk: scan::WalkOutput, min_size: u64) -> DupesReport {
             .then_with(|| a.hash.cmp(&b.hash))
     });
 
+    let total_groups = groups.len();
     let total_reclaimable = groups.iter().map(|group| group.reclaimable).sum();
     let redundant_files = groups.iter().map(|group| group.files.len() - 1).sum();
+    if options.limit > 0 {
+        groups.truncate(options.limit);
+    }
     skipped.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.reason.cmp(&b.reason)));
 
     DupesReport {
         root: walk.root,
-        min_size,
+        min_size: options.min_size,
         files_scanned,
+        total_groups,
         groups,
         total_reclaimable,
         redundant_files,
@@ -485,6 +500,14 @@ mod tests {
 
     fn file_entry(path: &str, size: u64) -> WalkEntry {
         file_at(Path::new(path), size)
+    }
+
+    /// Options for a scan with the given minimum size and no depth or row limit.
+    fn options(min_size: u64) -> DupesOptions {
+        DupesOptions {
+            min_size,
+            ..DupesOptions::default()
+        }
     }
 
     #[test]
@@ -778,12 +801,13 @@ mod tests {
         let small1 = write_file(root, "e/small1.bin", &[9u8; 100]);
         let small2 = write_file(root, "f/small2.bin", &[9u8; 100]);
 
-        let report = report_from_walk(scan::walk(root, WalkOptions::default()), 1);
+        let report = report_from_walk(scan::walk(root, WalkOptions::default()), &options(1));
 
         assert_eq!(report.root, root);
         assert_eq!(report.min_size, 1);
         assert_eq!(report.files_scanned, 6);
         assert!(report.skipped.is_empty());
+        assert_eq!(report.total_groups, 2);
         assert_eq!(report.groups.len(), 2);
         assert_eq!(report.redundant_files, 3);
         assert_eq!(report.total_reclaimable, 12_100);
@@ -811,14 +835,114 @@ mod tests {
         write_file(root, "e/small1.bin", &[9u8; 100]);
         write_file(root, "f/small2.bin", &[9u8; 100]);
 
-        let report = report_from_walk(scan::walk(root, WalkOptions::default()), 1000);
+        let report = report_from_walk(scan::walk(root, WalkOptions::default()), &options(1000));
 
         assert_eq!(report.min_size, 1000);
         assert_eq!(report.files_scanned, 4);
+        assert_eq!(report.total_groups, 1);
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.groups[0].size, 6000);
         assert_eq!(report.total_reclaimable, 6000);
         assert_eq!(report.redundant_files, 1);
+    }
+
+    #[test]
+    fn report_limit_keeps_the_heaviest_groups_but_totals_cover_all_of_them() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root, "a/one.bin", &[0x11u8; 3000]);
+        write_file(root, "b/one.bin", &[0x11u8; 3000]);
+        write_file(root, "a/two.bin", &[0x22u8; 2000]);
+        write_file(root, "b/two.bin", &[0x22u8; 2000]);
+        write_file(root, "a/three.bin", &[0x33u8; 1000]);
+        write_file(root, "b/three.bin", &[0x33u8; 1000]);
+        write_file(root, "c/three.bin", &[0x33u8; 1000]);
+
+        let walk = || scan::walk(root, WalkOptions::default());
+
+        let limited = report_from_walk(
+            walk(),
+            &DupesOptions {
+                limit: 2,
+                ..options(1)
+            },
+        );
+        assert_eq!(limited.total_groups, 3);
+        assert_eq!(limited.groups.len(), 2);
+        let sizes: Vec<u64> = limited.groups.iter().map(|group| group.size).collect();
+        assert_eq!(sizes, vec![3000, 2000]);
+        assert_eq!(limited.total_reclaimable, 3000 + 2000 + 2000);
+        assert_eq!(limited.redundant_files, 1 + 1 + 2);
+        assert_eq!(limited.files_scanned, 7);
+
+        let all = report_from_walk(walk(), &options(1));
+        assert_eq!(all.total_groups, 3);
+        assert_eq!(all.groups.len(), 3);
+
+        let one = report_from_walk(
+            walk(),
+            &DupesOptions {
+                limit: 1,
+                ..options(1)
+            },
+        );
+        assert_eq!(one.total_groups, 3);
+        assert_eq!(one.groups.len(), 1);
+        assert_eq!(one.groups[0].size, 3000);
+        assert_eq!(one.total_reclaimable, 7000);
+    }
+
+    #[test]
+    fn build_report_depth_limits_which_files_are_considered() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        // Depth 1: directly under the root.
+        write_file(root, "shallow-a.bin", &[1u8; 100]);
+        write_file(root, "shallow-b.bin", &[1u8; 100]);
+        // Depth 2: one directory down.
+        write_file(root, "sub/mid-a.bin", &[2u8; 200]);
+        write_file(root, "sub/mid-b.bin", &[2u8; 200]);
+        // Depth 3: two directories down.
+        write_file(root, "sub/deep/low-a.bin", &[3u8; 300]);
+        write_file(root, "sub/deep/low-b.bin", &[3u8; 300]);
+        write_file(root, "sub/deep/unique.bin", &[4u8; 301]);
+
+        let scan_with_depth = |max_depth: Option<usize>| {
+            build_report(
+                root,
+                &DupesOptions {
+                    max_depth,
+                    ..options(1)
+                },
+            )
+            .unwrap()
+        };
+
+        let depth_zero = scan_with_depth(Some(0));
+        assert_eq!(depth_zero.files_scanned, 0);
+        assert_eq!(depth_zero.total_groups, 0);
+        assert!(depth_zero.groups.is_empty());
+
+        let depth_one = scan_with_depth(Some(1));
+        assert_eq!(depth_one.files_scanned, 2);
+        assert_eq!(depth_one.total_groups, 1);
+        assert_eq!(depth_one.groups[0].size, 100);
+        assert_eq!(depth_one.total_reclaimable, 100);
+
+        let depth_two = scan_with_depth(Some(2));
+        assert_eq!(depth_two.files_scanned, 4);
+        assert_eq!(depth_two.total_groups, 2);
+        let sizes: Vec<u64> = depth_two.groups.iter().map(|group| group.size).collect();
+        assert_eq!(sizes, vec![200, 100]);
+        assert_eq!(depth_two.total_reclaimable, 300);
+
+        let unlimited = scan_with_depth(None);
+        assert_eq!(unlimited.files_scanned, 7);
+        assert_eq!(unlimited.total_groups, 3);
+        let sizes: Vec<u64> = unlimited.groups.iter().map(|group| group.size).collect();
+        assert_eq!(sizes, vec![300, 200, 100]);
+        assert_eq!(unlimited.total_reclaimable, 600);
+        assert_eq!(unlimited.redundant_files, 3);
     }
 
     #[test]
@@ -828,12 +952,15 @@ mod tests {
         let empty1 = write_file(root, "empty1.bin", b"");
         let empty2 = write_file(root, "empty2.bin", b"");
 
-        let default_report = report_from_walk(scan::walk(root, WalkOptions::default()), 1);
+        let default_report =
+            report_from_walk(scan::walk(root, WalkOptions::default()), &options(1));
         assert!(default_report.groups.is_empty());
+        assert_eq!(default_report.total_groups, 0);
         assert_eq!(default_report.total_reclaimable, 0);
         assert_eq!(default_report.redundant_files, 0);
 
-        let zero_report = report_from_walk(scan::walk(root, WalkOptions::default()), 0);
+        let zero_report = report_from_walk(scan::walk(root, WalkOptions::default()), &options(0));
+        assert_eq!(zero_report.total_groups, 1);
         assert_eq!(zero_report.groups.len(), 1);
         let group = &zero_report.groups[0];
         assert_eq!(group.size, 0);
@@ -865,9 +992,10 @@ mod tests {
             skipped: Vec::new(),
         };
 
-        let report = report_from_walk(walk, 1);
+        let report = report_from_walk(walk, &options(1));
 
         assert!(report.groups.is_empty());
+        assert_eq!(report.total_groups, 0);
         assert_eq!(report.total_reclaimable, 0);
         assert_eq!(report.redundant_files, 0);
         assert_eq!(report.files_scanned, 4);
@@ -902,17 +1030,13 @@ mod tests {
         write_file(root, "e/partial-a.bin", &bytes_with_tail(5000, 0x31, 1));
         write_file(root, "e/partial-b.bin", &bytes_with_tail(5000, 0x31, 2));
 
-        let options = DupesOptions {
-            include_hidden: false,
-            min_size: 1,
-            ..DupesOptions::default()
-        };
-        let report = build_report(root, &options).unwrap();
+        let report = build_report(root, &options(1)).unwrap();
 
         assert_eq!(report.root, root);
         assert_eq!(report.min_size, 1);
         assert_eq!(report.files_scanned, 7);
         assert!(report.skipped.is_empty());
+        assert_eq!(report.total_groups, 2);
         assert_eq!(report.groups.len(), 2);
         assert_eq!(report.groups[0].size, 6000);
         assert_eq!(report.groups[0].files, vec![big_a, big_b]);
@@ -943,6 +1067,7 @@ mod tests {
             root: PathBuf::from("root"),
             min_size: 1,
             files_scanned: 5,
+            total_groups: 1,
             groups: vec![group(2048, &["root/a.bin", "root/b.bin"])],
             total_reclaimable: 2048,
             redundant_files: 1,
@@ -971,6 +1096,7 @@ mod tests {
             root: PathBuf::from("root"),
             min_size: 1,
             files_scanned: 8,
+            total_groups: 2,
             groups: vec![
                 group(3 * 1024 * 1024, &["root/a.mkv", "root/b.mkv", "root/c.mkv"]),
                 group(2048, &["root/x.bin", "root/y.bin"]),
@@ -1007,6 +1133,7 @@ mod tests {
             root: PathBuf::from("root"),
             min_size: 1,
             files_scanned: 3,
+            total_groups: 0,
             groups: Vec::new(),
             total_reclaimable: 0,
             redundant_files: 0,
