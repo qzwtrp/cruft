@@ -93,6 +93,8 @@ Scanning projects: 72.01 MiB in 8 files
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `-d, --depth <N>` | unlimited | Only consider files up to this depth relative to the scan root. Files directly under the root are depth `1`; `0` considers no files. Deeper directories are not visited at all. |
+| `-n, --limit <N>` | `20` | Maximum number of duplicate groups to show. `0` shows every group. |
 | `-m, --min-size <SIZE>` | `1` | Ignore files smaller than `SIZE`. A plain number is bytes; suffixes `K`/`KiB`, `M`/`MiB`, `G`/`GiB`, `T`/`TiB` are binary (1024-based), `KB`/`MB`/`GB`/`TB` are decimal. The default of `1` skips empty files; use `--min-size 0` to include them. |
 | `--hidden` | off | Include hidden files and directories (names starting with a dot). |
 | `--json` | off | Print the report as JSON instead of a table. |
@@ -111,6 +113,8 @@ GROUP  COPIES  SIZE EACH  RECLAIMABLE  FILES
 
 For each group the table shows the size of every copy, how many copies exist, the space that keeping one copy would free (`size × (copies − 1)`), and every redundant file path. Groups are sorted by reclaimable space, then by file size.
 
+`--depth` applies to the scan itself: deeper directories are never entered, so their files are neither counted nor hashed. `--limit` only trims the listed groups: the summary line and the JSON totals always describe the whole scan, and a truncated table ends with a hint such as `Showing 20 of 15075 groups (use --limit 0 to show all).`
+
 `cruft dupes assets2 --json` for the same tree:
 
 ```json
@@ -118,6 +122,7 @@ For each group the table shows the size of every copy, how many copies exist, th
   "root": "assets2",
   "min_size": 1,
   "files_scanned": 5,
+  "total_groups": 2,
   "groups": [
     {
       "size": 1572864,
@@ -148,10 +153,11 @@ For each group the table shows the size of every copy, how many copies exist, th
 | Field | Meaning |
 | --- | --- |
 | `root`, `min_size` | Normalized scan root and the size threshold that was applied. |
-| `files_scanned` | Regular files found by the walk (before the size threshold). |
-| `groups[]` | Duplicate groups: `size` of each copy in bytes, full BLAKE3 `hash` as lowercase hex, sorted `files`, and `reclaimable` bytes. |
-| `total_reclaimable` | Sum of `reclaimable` over all groups. |
-| `redundant_files` | Number of copies beyond the first in each group. |
+| `files_scanned` | Regular files found by the walk (before the size threshold and within `--depth`). |
+| `total_groups` | Number of duplicate groups found, before `--limit` is applied. |
+| `groups[]` | Up to `--limit` heaviest duplicate groups (all of them when `--limit 0`): `size` of each copy in bytes, full BLAKE3 `hash` as lowercase hex, sorted `files`, and `reclaimable` bytes. |
+| `total_reclaimable` | Sum of `reclaimable` over all groups, including any trimmed from `groups[]`. |
+| `redundant_files` | Number of copies beyond the first in each group, across all groups. |
 | `skipped[]` | Entries that could not be counted or read: `path` and `reason`. |
 
 ## How it works
@@ -164,7 +170,7 @@ For each group the table shows the size of every copy, how many copies exist, th
 
 Reading whole files is the expensive part of duplicate detection, so `cruft` narrows the candidate set before touching file contents in full:
 
-1. **Exact size.** Regular files below `--min-size` are dropped and the rest are grouped by their byte length. A file with a unique size cannot have a duplicate, so those groups leave the funnel immediately.
+1. **Exact size.** Regular files below `--min-size` are dropped and the rest are grouped by their byte length (`--depth` has already kept the walk from descending past the limit). A file with a unique size cannot have a duplicate, so those groups leave the funnel immediately.
 2. **Prefix hash.** For every file in a size group with at least two members, the first 4 KiB (`PREFIX_BYTES = 4096`) are hashed with BLAKE3 in parallel via `rayon`. Groups that no longer share `(size, prefix hash)` are discarded. Files of 4 KiB or less are hashed in full at this stage and never read again.
 3. **Full hash.** Remaining candidates are hashed completely with BLAKE3 in parallel. Only files that still agree on `(size, full hash)` form duplicate groups, and each group's reclaimable space is `size × (copies − 1)`.
 
