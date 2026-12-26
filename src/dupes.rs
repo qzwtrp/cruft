@@ -292,6 +292,10 @@ pub struct DupesReport {
 pub struct DupesOptions {
     /// Include hidden entries (names starting with a dot).
     pub include_hidden: bool,
+    /// Maximum depth of files to consider; `None` scans the whole tree.
+    pub max_depth: Option<usize>,
+    /// Maximum number of groups to report; `0` reports all.
+    pub limit: usize,
     /// Ignore files smaller than this many bytes.
     pub min_size: u64,
 }
@@ -901,6 +905,7 @@ mod tests {
         let options = DupesOptions {
             include_hidden: false,
             min_size: 1,
+            ..DupesOptions::default()
         };
         let report = build_report(root, &options).unwrap();
 

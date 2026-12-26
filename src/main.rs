@@ -52,6 +52,8 @@ fn run_top(args: TopArgs) -> Result<(), Error> {
 fn run_dupes(args: DupesArgs) -> Result<(), Error> {
     let options = DupesOptions {
         include_hidden: args.hidden,
+        max_depth: args.depth,
+        limit: args.limit,
         min_size: args.min_size,
     };
     let report = dupes::build_report(&args.path, &options)?;

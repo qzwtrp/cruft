@@ -58,6 +58,14 @@ pub struct DupesArgs {
     #[arg(default_value = ".")]
     pub path: PathBuf,
 
+    /// Maximum depth of files to consider, relative to the scan root (files directly under the root are depth 1)
+    #[arg(short, long, value_name = "N")]
+    pub depth: Option<usize>,
+
+    /// Maximum number of duplicate groups to show (0 shows all)
+    #[arg(short = 'n', long, value_name = "N", default_value_t = 20)]
+    pub limit: usize,
+
     /// Minimum file size to consider, e.g. 4096, 64KiB or 10MiB
     #[arg(
         short,
@@ -123,15 +131,45 @@ mod tests {
     }
 
     #[test]
-    fn dupes_defaults_to_one_byte_minimum() {
+    fn dupes_defaults_to_one_byte_minimum_and_twenty_groups() {
         let cli = Cli::try_parse_from(["cruft", "dupes"]).unwrap();
         let Command::Dupes(args) = cli.command else {
             panic!("expected dupes command");
         };
         assert_eq!(args.path, PathBuf::from("."));
+        assert_eq!(args.depth, None);
+        assert_eq!(args.limit, 20);
         assert_eq!(args.min_size, 1);
         assert!(!args.hidden);
         assert!(!args.json);
+    }
+
+    #[test]
+    fn dupes_parses_depth_and_limit_flags() {
+        let cli = Cli::try_parse_from([
+            "cruft", "dupes", "photos", "--depth", "2", "--limit", "0", "--hidden", "--json",
+        ])
+        .unwrap();
+        let Command::Dupes(args) = cli.command else {
+            panic!("expected dupes command");
+        };
+        assert_eq!(args.path, PathBuf::from("photos"));
+        assert_eq!(args.depth, Some(2));
+        assert_eq!(args.limit, 0);
+        assert!(args.hidden);
+        assert!(args.json);
+
+        let cli = Cli::try_parse_from([
+            "cruft", "dupes", "-d", "1", "-n", "5", "-m", "64KiB", "photos",
+        ])
+        .unwrap();
+        let Command::Dupes(args) = cli.command else {
+            panic!("expected dupes command");
+        };
+        assert_eq!(args.depth, Some(1));
+        assert_eq!(args.limit, 5);
+        assert_eq!(args.min_size, 64 * 1024);
+        assert_eq!(args.path, PathBuf::from("photos"));
     }
 
     #[test]
