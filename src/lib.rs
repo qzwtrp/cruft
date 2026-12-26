@@ -2,3 +2,5 @@
 //!
 //! The crate is split into a small library of testable building blocks and a
 //! thin binary that parses CLI arguments and prints results.
+
+pub mod units;
