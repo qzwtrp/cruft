@@ -25,10 +25,10 @@ fn build_project(root: &Path) {
     write_file(root, "target/debug/app", &vec![1u8; 4096]);
     write_file(root, "target/debug/app.pdb", &vec![2u8; 2048]);
     write_file(root, "src/main.rs", &vec![3u8; 512]);
-    write_file(root, "README.md", &vec![4u8; 100]);
+    write_file(root, "README.md", &[4u8; 100]);
     fs::create_dir_all(root.join("empty")).unwrap();
     write_file(root, ".hidden/secret.bin", &vec![5u8; 1000]);
-    write_file(root, ".dotfile", &vec![6u8; 10]);
+    write_file(root, ".dotfile", &[6u8; 10]);
 }
 
 /// Joins slash-separated relative segments with the platform separator.
@@ -129,14 +129,29 @@ fn top_table_prints_human_readable_sizes_and_aligned_columns() {
     let lines: Vec<&str> = stdout.lines().collect();
     let root_text = root.display().to_string();
 
-    assert_eq!(lines[0], format!("Scanning {root_text}: 6.60 KiB in 4 files"));
+    assert_eq!(
+        lines[0],
+        format!("Scanning {root_text}: 6.60 KiB in 4 files")
+    );
     assert_eq!(lines[1], "");
     assert_eq!(lines[2], "    SIZE  KIND  PATH");
     assert_eq!(lines[3], format!("6.60 KiB  dir   {root_text}"));
-    assert_eq!(lines[4], format!("6.00 KiB  dir   {}", root.join("target").display()));
-    assert_eq!(lines[5], format!("   512 B  dir   {}", root.join("src").display()));
-    assert_eq!(lines[6], format!("   100 B  file  {}", root.join("README.md").display()));
-    assert_eq!(lines[7], format!("     0 B  dir   {}", root.join("empty").display()));
+    assert_eq!(
+        lines[4],
+        format!("6.00 KiB  dir   {}", root.join("target").display())
+    );
+    assert_eq!(
+        lines[5],
+        format!("   512 B  dir   {}", root.join("src").display())
+    );
+    assert_eq!(
+        lines[6],
+        format!("   100 B  file  {}", root.join("README.md").display())
+    );
+    assert_eq!(
+        lines[7],
+        format!("     0 B  dir   {}", root.join("empty").display())
+    );
     assert_eq!(lines.len(), 8);
 }
 
@@ -235,8 +250,9 @@ fn top_reports_a_missing_root_with_exit_code_one() {
         .code(1)
         .stdout("")
         .stderr(
-            predicates::str::contains("error: cannot access")
-                .and(predicates::str::contains(missing.to_string_lossy().as_ref())),
+            predicates::str::contains("error: cannot access").and(predicates::str::contains(
+                missing.to_string_lossy().as_ref(),
+            )),
         );
 }
 
@@ -256,16 +272,12 @@ fn top_reports_a_file_root_as_not_a_directory() {
 
 #[test]
 fn top_help_and_version_describe_the_command() {
-    cruft()
-        .args(["top", "--help"])
-        .assert()
-        .success()
-        .stdout(
-            predicates::str::contains("--depth")
-                .and(predicates::str::contains("--limit"))
-                .and(predicates::str::contains("--hidden"))
-                .and(predicates::str::contains("--json")),
-        );
+    cruft().args(["top", "--help"]).assert().success().stdout(
+        predicates::str::contains("--depth")
+            .and(predicates::str::contains("--limit"))
+            .and(predicates::str::contains("--hidden"))
+            .and(predicates::str::contains("--json")),
+    );
 
     cruft()
         .arg("--version")

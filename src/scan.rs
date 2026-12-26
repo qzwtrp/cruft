@@ -320,7 +320,11 @@ mod tests {
         write_file(&root.join("visible.txt"), b"hello");
 
         let default_walk = walk(root, WalkOptions::default());
-        let paths: Vec<_> = default_walk.entries.iter().map(|e| e.path.clone()).collect();
+        let paths: Vec<_> = default_walk
+            .entries
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
         assert_eq!(paths, vec![root.to_path_buf(), root.join("visible.txt")]);
         assert!(default_walk.skipped.is_empty());
 
@@ -354,7 +358,12 @@ mod tests {
 
         assert_eq!(output.root, dir.path());
         assert_eq!(output.entries[0].path, dir.path());
-        assert!(output.entries.iter().any(|e| e.path == dir.path().join("a.txt")));
+        assert!(
+            output
+                .entries
+                .iter()
+                .any(|e| e.path == dir.path().join("a.txt"))
+        );
     }
 
     #[cfg(unix)]
@@ -412,6 +421,11 @@ mod tests {
         assert_eq!(output.root, link);
         assert!(output.skipped.is_empty());
         assert_eq!(output.entries[0].kind, EntryKind::Dir);
-        assert!(output.entries.iter().any(|e| e.path == link.join("inside.txt")));
+        assert!(
+            output
+                .entries
+                .iter()
+                .any(|e| e.path == link.join("inside.txt"))
+        );
     }
 }

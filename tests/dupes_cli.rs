@@ -27,7 +27,11 @@ fn build_archive(root: &Path) -> (Vec<u8>, Vec<u8>) {
     write_file(root, "backup/a-copy.txt", &big_content);
     write_file(root, "docs/b.txt", &small_content);
     write_file(root, "backup/b-copy.txt", &small_content);
-    write_file(root, "misc/same-size-different.bin", &bytes_with_tail(BIG, 0xAB, 2));
+    write_file(
+        root,
+        "misc/same-size-different.bin",
+        &bytes_with_tail(BIG, 0xAB, 2),
+    );
     write_file(root, "misc/partial.bin", &bytes_with_tail(BIG, 0xAB, 4));
 
     (big_content, small_content)
@@ -84,10 +88,7 @@ fn dupes_json_groups_files_by_content_and_reports_reclaimable_space() {
     let big = &groups[0];
     assert_eq!(big["size"], 5000);
     assert_eq!(big["reclaimable"], 5000);
-    assert_eq!(
-        big["hash"],
-        blake3::hash(&big_content).to_hex().as_str()
-    );
+    assert_eq!(big["hash"], blake3::hash(&big_content).to_hex().as_str());
     assert_eq!(
         json_paths(big),
         vec![
@@ -231,10 +232,7 @@ fn dupes_hidden_flag_includes_hidden_copies() {
     assert_eq!(with_hidden["total_reclaimable"], 300);
     assert_eq!(
         json_paths(&with_hidden["groups"][0]),
-        vec![
-            root.join(".hidden-copy.bin"),
-            root.join("visible.bin"),
-        ]
+        vec![root.join(".hidden-copy.bin"), root.join("visible.bin"),]
     );
 }
 
@@ -266,20 +264,17 @@ fn dupes_reports_a_missing_root_with_exit_code_one() {
         .code(1)
         .stdout("")
         .stderr(
-            predicates::str::contains("error: cannot access")
-                .and(predicates::str::contains(missing.to_string_lossy().as_ref())),
+            predicates::str::contains("error: cannot access").and(predicates::str::contains(
+                missing.to_string_lossy().as_ref(),
+            )),
         );
 }
 
 #[test]
 fn dupes_help_describes_the_funnel_flags() {
-    cruft()
-        .args(["dupes", "--help"])
-        .assert()
-        .success()
-        .stdout(
-            predicates::str::contains("--min-size")
-                .and(predicates::str::contains("--hidden"))
-                .and(predicates::str::contains("--json")),
-        );
+    cruft().args(["dupes", "--help"]).assert().success().stdout(
+        predicates::str::contains("--min-size")
+            .and(predicates::str::contains("--hidden"))
+            .and(predicates::str::contains("--json")),
+    );
 }

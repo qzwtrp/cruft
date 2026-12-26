@@ -43,7 +43,10 @@ pub fn group_by_size(entries: &[WalkEntry], min_size: u64) -> BTreeMap<u64, Vec<
     let mut groups: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
     for entry in entries {
         if entry.kind == EntryKind::File && entry.size >= min_size {
-            groups.entry(entry.size).or_default().push(entry.path.clone());
+            groups
+                .entry(entry.size)
+                .or_default()
+                .push(entry.path.clone());
         }
     }
     groups.retain(|_, paths| paths.len() > 1);
@@ -218,12 +221,10 @@ fn verify_full(
         if group.already_full {
             groups.insert((group.size, *group.hash.as_bytes()), group.files);
         } else {
-            candidates.extend(
-                group
-                    .files
-                    .into_iter()
-                    .map(|path| FullCandidate { size: group.size, path }),
-            );
+            candidates.extend(group.files.into_iter().map(|path| FullCandidate {
+                size: group.size,
+                path,
+            }));
         }
     }
 
@@ -583,10 +584,7 @@ mod tests {
         let a = write_file(dir.path(), "a.bin", &bytes_with_tail(100, 0x11, 0));
         let b = write_file(dir.path(), "b.bin", &bytes_with_tail(100, 0x11, 1));
 
-        assert_ne!(
-            hash_prefix(&a, 100).unwrap(),
-            hash_prefix(&b, 100).unwrap()
-        );
+        assert_ne!(hash_prefix(&a, 100).unwrap(), hash_prefix(&b, 100).unwrap());
     }
 
     #[test]
@@ -877,14 +875,8 @@ mod tests {
         assert_eq!(
             skipped,
             vec![
-                (
-                    grown_a,
-                    "file changed during scan (size was 5000 bytes)"
-                ),
-                (
-                    grown_b,
-                    "file changed during scan (size was 5000 bytes)"
-                ),
+                (grown_a, "file changed during scan (size was 5000 bytes)"),
+                (grown_b, "file changed during scan (size was 5000 bytes)"),
                 (shrunk_a, "file changed during scan (size was 11 bytes)"),
                 (shrunk_b, "file changed during scan (size was 11 bytes)"),
             ]

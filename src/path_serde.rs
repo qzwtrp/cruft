@@ -59,6 +59,9 @@ mod tests {
             paths: vec![PathBuf::from(OsStr::from_bytes(b"\xff"))],
         };
         let json = serde_json::to_string(&sample).unwrap();
-        assert_eq!(json, "{\"path\":\"bad\u{fffd}name\",\"paths\":[\"\u{fffd}\"]}");
+        assert_eq!(
+            json,
+            "{\"path\":\"bad\u{fffd}name\",\"paths\":[\"\u{fffd}\"]}"
+        );
     }
 }

@@ -181,7 +181,7 @@ pub fn render_table(report: &TopReport) -> String {
         .unwrap_or(0)
         .max("SIZE".len());
 
-    let _ = writeln!(out, "{:>width$}  {:<4}  {}", "SIZE", "KIND", "PATH");
+    let _ = writeln!(out, "{:>width$}  {:<4}  PATH", "SIZE", "KIND");
     for (entry, size) in report.entries.iter().zip(&sizes) {
         let kind = match entry.kind {
             EntryKind::Dir => "dir",
@@ -373,7 +373,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir_all(root.join("target").join("debug")).unwrap();
-        std::fs::write(root.join("target").join("debug").join("app"), vec![0u8; 4096]).unwrap();
+        std::fs::write(
+            root.join("target").join("debug").join("app"),
+            vec![0u8; 4096],
+        )
+        .unwrap();
         std::fs::write(root.join("main.rs"), vec![0u8; 512]).unwrap();
 
         let options = TopOptions {
