@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::error::Error;
 use crate::path_serde;
 use crate::scan::{self, EntryKind, SkippedEntry, WalkEntry, WalkOptions};
+use crate::units::{count_label, format_bytes};
 
 /// Adds every file's size to each ancestor directory, up to and including `root`.
 ///
@@ -144,6 +145,57 @@ fn report_from_walk(walk: scan::WalkOutput, options: &TopOptions) -> TopReport {
         entries,
         skipped: walk.skipped,
     }
+}
+
+/// Renders the report as a plain-text table with human-readable sizes.
+///
+/// The output starts with a one-line scan summary, followed by a
+/// `SIZE  KIND  PATH` table with right-aligned sizes.
+pub fn render_table(report: &TopReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Scanning {}: {} in {}",
+        report.root.display(),
+        format_bytes(report.total_size),
+        count_label(report.total_files, "file", "files")
+    );
+    out.push('\n');
+
+    if report.entries.is_empty() {
+        out.push_str("No entries to show.\n");
+        return out;
+    }
+
+    let sizes: Vec<String> = report
+        .entries
+        .iter()
+        .map(|entry| format_bytes(entry.size))
+        .collect();
+    let width = sizes
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max("SIZE".len());
+
+    let _ = writeln!(out, "{:>width$}  {:<4}  {}", "SIZE", "KIND", "PATH");
+    for (entry, size) in report.entries.iter().zip(&sizes) {
+        let kind = match entry.kind {
+            EntryKind::Dir => "dir",
+            EntryKind::File => "file",
+        };
+        let _ = writeln!(
+            out,
+            "{:>width$}  {:<4}  {}",
+            size,
+            kind,
+            entry.path.display()
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -353,5 +405,68 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("nope");
         assert!(build_report(&missing, &TopOptions::default()).is_err());
+    }
+
+    #[test]
+    fn render_table_prints_summary_header_and_aligned_rows() {
+        let report = TopReport {
+            root: PathBuf::from("root"),
+            total_size: 2048,
+            total_files: 1,
+            entries: vec![
+                row("root", 2048, EntryKind::Dir, 0),
+                row("root/target", 2048, EntryKind::Dir, 1),
+                row("root/target/app.bin", 2048, EntryKind::File, 2),
+            ],
+            skipped: Vec::new(),
+        };
+
+        let expected = "\
+Scanning root: 2.00 KiB in 1 file
+
+    SIZE  KIND  PATH
+2.00 KiB  dir   root
+2.00 KiB  dir   root/target
+2.00 KiB  file  root/target/app.bin
+";
+        assert_eq!(render_table(&report), expected);
+    }
+
+    #[test]
+    fn render_table_mixes_byte_and_binary_units() {
+        let report = TopReport {
+            root: PathBuf::from("root"),
+            total_size: 3 * 1024 * 1024 + 1536 + 512,
+            total_files: 3,
+            entries: vec![
+                row("root", 3 * 1024 * 1024 + 1536 + 512, EntryKind::Dir, 0),
+                row("root/big.bin", 3 * 1024 * 1024, EntryKind::File, 1),
+                row("root/mid.bin", 1536, EntryKind::File, 1),
+                row("root/small.bin", 512, EntryKind::File, 1),
+            ],
+            skipped: Vec::new(),
+        };
+
+        let table = render_table(&report);
+        assert!(table.starts_with("Scanning root: 3.00 MiB in 3 files\n\n"));
+        assert!(table.contains("\n3.00 MiB  dir   root\n"));
+        assert!(table.contains("\n3.00 MiB  file  root/big.bin\n"));
+        assert!(table.contains("\n1.50 KiB  file  root/mid.bin\n"));
+        assert!(table.contains("\n   512 B  file  root/small.bin\n"));
+    }
+
+    #[test]
+    fn render_table_handles_an_empty_report() {
+        let report = TopReport {
+            root: PathBuf::from("root"),
+            total_size: 0,
+            total_files: 0,
+            entries: Vec::new(),
+            skipped: Vec::new(),
+        };
+        assert_eq!(
+            render_table(&report),
+            "Scanning root: 0 B in 0 files\n\nNo entries to show.\n"
+        );
     }
 }
