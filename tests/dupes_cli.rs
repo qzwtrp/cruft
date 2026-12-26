@@ -78,6 +78,7 @@ fn dupes_json_groups_files_by_content_and_reports_reclaimable_space() {
     assert_eq!(json["root"], root.to_string_lossy().as_ref());
     assert_eq!(json["min_size"], 1);
     assert_eq!(json["files_scanned"], 6);
+    assert_eq!(json["total_groups"], 2);
     assert_eq!(json["redundant_files"], 2);
     assert_eq!(json["total_reclaimable"], 5100);
     assert_eq!(json["skipped"], serde_json::json!([]));
@@ -195,24 +196,116 @@ fn dupes_min_size_filters_out_smaller_pairs() {
     write_file(root, "large2.bin", &[2u8; BIG]);
 
     let default = dupes_json(root, &[]);
+    assert_eq!(default["total_groups"], 2);
     assert_eq!(default["groups"].as_array().unwrap().len(), 2);
     assert_eq!(default["total_reclaimable"], 5100);
 
     let at_least_small = dupes_json(root, &["--min-size", "100"]);
     assert_eq!(at_least_small["min_size"], 100);
+    assert_eq!(at_least_small["total_groups"], 2);
     assert_eq!(at_least_small["groups"].as_array().unwrap().len(), 2);
 
     let kib = dupes_json(root, &["--min-size", "1KiB"]);
     assert_eq!(kib["min_size"], 1024);
     assert_eq!(kib["files_scanned"], 4);
+    assert_eq!(kib["total_groups"], 1);
     assert_eq!(kib["groups"].as_array().unwrap().len(), 1);
     assert_eq!(kib["groups"][0]["size"], 5000);
     assert_eq!(kib["total_reclaimable"], 5000);
     assert_eq!(kib["redundant_files"], 1);
 
     let too_big = dupes_json(root, &["-m", "5KiB"]);
+    assert_eq!(too_big["total_groups"], 0);
     assert_eq!(too_big["groups"], serde_json::json!([]));
     assert_eq!(too_big["total_reclaimable"], 0);
+}
+
+#[test]
+fn dupes_limit_trims_groups_but_keeps_scan_totals() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write_file(root, "a1.bin", &[0x11u8; 3000]);
+    write_file(root, "a2.bin", &[0x11u8; 3000]);
+    write_file(root, "b1.bin", &[0x22u8; 2000]);
+    write_file(root, "b2.bin", &[0x22u8; 2000]);
+    write_file(root, "c1.bin", &[0x33u8; 1000]);
+    write_file(root, "c2.bin", &[0x33u8; 1000]);
+    write_file(root, "c3.bin", &[0x33u8; 1000]);
+
+    let all = dupes_json(root, &[]);
+    assert_eq!(all["total_groups"], 3);
+    assert_eq!(all["groups"].as_array().unwrap().len(), 3);
+    assert_eq!(all["redundant_files"], 4);
+    assert_eq!(all["total_reclaimable"], 7000);
+
+    let limited = dupes_json(root, &["--limit", "1"]);
+    assert_eq!(limited["files_scanned"], 7);
+    assert_eq!(limited["total_groups"], 3);
+    assert_eq!(limited["total_reclaimable"], 7000);
+    assert_eq!(limited["redundant_files"], 4);
+    let groups = limited["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["size"], 3000);
+    assert_eq!(groups[0]["reclaimable"], 3000);
+
+    let unlimited = dupes_json(root, &["-n", "0"]);
+    assert_eq!(unlimited["total_groups"], 3);
+    assert_eq!(unlimited["groups"].as_array().unwrap().len(), 3);
+
+    let output = cruft()
+        .arg("dupes")
+        .arg(root)
+        .args(["--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.starts_with(&format!(
+            "Scanning {}: 3 duplicate groups, 4 redundant files, 6.84 KiB reclaimable\n\n",
+            root.display()
+        )),
+        "unexpected table: {stdout}"
+    );
+    assert!(stdout.contains("GROUP  COPIES  SIZE EACH  RECLAIMABLE  FILES\n"));
+    assert!(stdout.ends_with("\n\nShowing 1 of 3 groups (use --limit 0 to show all).\n"));
+}
+
+#[test]
+fn dupes_depth_limits_which_files_are_considered() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write_file(root, "top-a.bin", &[1u8; 100]);
+    write_file(root, "top-b.bin", &[1u8; 100]);
+    write_file(root, "sub/mid-a.bin", &[2u8; 200]);
+    write_file(root, "sub/mid-b.bin", &[2u8; 200]);
+    write_file(root, "sub/deep/low-a.bin", &[3u8; 300]);
+    write_file(root, "sub/deep/low-b.bin", &[3u8; 300]);
+
+    let depth_zero = dupes_json(root, &["--depth", "0"]);
+    assert_eq!(depth_zero["files_scanned"], 0);
+    assert_eq!(depth_zero["total_groups"], 0);
+    assert_eq!(depth_zero["groups"], serde_json::json!([]));
+
+    let depth_one = dupes_json(root, &["--depth", "1"]);
+    assert_eq!(depth_one["files_scanned"], 2);
+    assert_eq!(depth_one["total_groups"], 1);
+    assert_eq!(depth_one["groups"][0]["size"], 100);
+    assert_eq!(depth_one["total_reclaimable"], 100);
+
+    let depth_two = dupes_json(root, &["-d", "2"]);
+    assert_eq!(depth_two["files_scanned"], 4);
+    assert_eq!(depth_two["total_groups"], 2);
+    assert_eq!(depth_two["groups"][0]["size"], 200);
+    assert_eq!(depth_two["groups"][1]["size"], 100);
+    assert_eq!(depth_two["total_reclaimable"], 300);
+
+    let unlimited = dupes_json(root, &[]);
+    assert_eq!(unlimited["files_scanned"], 6);
+    assert_eq!(unlimited["total_groups"], 3);
+    assert_eq!(unlimited["total_reclaimable"], 600);
+    assert_eq!(unlimited["redundant_files"], 3);
 }
 
 #[test]
@@ -273,7 +366,9 @@ fn dupes_reports_a_missing_root_with_exit_code_one() {
 #[test]
 fn dupes_help_describes_the_funnel_flags() {
     cruft().args(["dupes", "--help"]).assert().success().stdout(
-        predicates::str::contains("--min-size")
+        predicates::str::contains("--depth")
+            .and(predicates::str::contains("--limit"))
+            .and(predicates::str::contains("--min-size"))
             .and(predicates::str::contains("--hidden"))
             .and(predicates::str::contains("--json")),
     );
