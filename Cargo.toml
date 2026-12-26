@@ -7,7 +7,6 @@ description = "A fast, minimalist CLI utility to find disk space hogs and exact 
 authors = ["qzwtrp"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/qzwtrp/cruft"
-homepage = "https://github.com/qzwtrp/cruft"
 readme = "README.md"
 keywords = ["cli", "disk-usage", "duplicates", "cleanup", "filesystem"]
 categories = ["command-line-utilities", "filesystem"]
