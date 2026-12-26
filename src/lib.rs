@@ -4,6 +4,7 @@
 //! thin binary that parses CLI arguments and prints results.
 
 pub mod cli;
+pub mod dupes;
 pub mod error;
 pub mod path_serde;
 pub mod scan;
