@@ -379,9 +379,10 @@ fn report_from_walk(walk: scan::WalkOutput, options: &DupesOptions) -> DupesRepo
 
 /// Renders the duplicate report as a plain-text table with human-readable sizes.
 ///
-/// The first line summarizes the scan. Each group then lists its files in a
-/// `GROUP  COPIES  SIZE EACH  RECLAIMABLE  FILES` table, with the shared
-/// columns printed on the group's first row and paths continuing below.
+/// The first line summarizes the whole scan. Each group then lists its files
+/// in a `GROUP  COPIES  SIZE EACH  RECLAIMABLE  FILES` table, with the shared
+/// columns printed on the group's first row and paths continuing below. When
+/// `--limit` trimmed the groups, a closing line says how many are shown.
 pub fn render_table(report: &DupesReport) -> String {
     use std::fmt::Write as _;
 
@@ -390,7 +391,7 @@ pub fn render_table(report: &DupesReport) -> String {
         out,
         "Scanning {}: {}, {}, {} reclaimable",
         report.root.display(),
-        count_label(report.groups.len(), "duplicate group", "duplicate groups"),
+        count_label(report.total_groups, "duplicate group", "duplicate groups"),
         count_label(report.redundant_files, "redundant file", "redundant files"),
         format_bytes(report.total_reclaimable)
     );
@@ -469,6 +470,15 @@ pub fn render_table(report: &DupesReport) -> String {
                 );
             }
         }
+    }
+
+    if report.groups.len() < report.total_groups {
+        let _ = writeln!(
+            out,
+            "\nShowing {} of {} (use --limit 0 to show all).",
+            report.groups.len(),
+            count_label(report.total_groups, "group", "groups")
+        );
     }
 
     out
@@ -1125,6 +1135,34 @@ mod tests {
         );
         assert_eq!(lines[7], format!("{:39}root/y.bin", ""));
         assert_eq!(lines.len(), 8);
+    }
+
+    #[test]
+    fn render_table_notes_when_groups_are_truncated() {
+        let report = DupesReport {
+            root: PathBuf::from("root"),
+            min_size: 1,
+            files_scanned: 40,
+            total_groups: 15075,
+            groups: vec![
+                group(2048, &["root/a.bin", "root/b.bin"]),
+                group(1024, &["root/c.bin", "root/d.bin"]),
+            ],
+            total_reclaimable: 3072,
+            redundant_files: 2,
+            skipped: Vec::new(),
+        };
+
+        let table = render_table(&report);
+        assert!(table.starts_with(
+            "Scanning root: 15075 duplicate groups, 2 redundant files, 3.00 KiB reclaimable\n\n"
+        ));
+        assert!(table.contains("GROUP  COPIES  SIZE EACH  RECLAIMABLE  FILES\n"));
+        assert!(
+            table.ends_with(
+                "root/d.bin\n\nShowing 2 of 15075 groups (use --limit 0 to show all).\n"
+            )
+        );
     }
 
     #[test]
