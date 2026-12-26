@@ -315,13 +315,12 @@ fn top_records_symlinks_as_skipped_and_mentions_them_on_stderr() {
         })
         .collect();
     skipped_paths.sort();
-    assert_eq!(
-        skipped_paths,
-        vec![
-            (dir_link, "symlink (not followed)".to_owned()),
-            (link, "symlink (not followed)".to_owned()),
-        ]
-    );
+    let mut expected = vec![
+        (dir_link, "symlink (not followed)".to_owned()),
+        (link, "symlink (not followed)".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(skipped_paths, expected);
 
     let output = cruft().arg("top").arg(root).output().unwrap();
     assert!(output.status.success());
