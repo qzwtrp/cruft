@@ -15,18 +15,24 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
+use serde::Serialize;
 
-use crate::scan::{EntryKind, SkippedEntry, WalkEntry};
+use crate::error::Error;
+use crate::path_serde;
+use crate::scan::{self, EntryKind, SkippedEntry, WalkEntry, WalkOptions};
 
 /// Number of leading bytes compared in the second stage (4 KiB).
 ///
 /// Files no larger than this are fully hashed by the second stage, so they
 /// never need to be read again.
 pub const PREFIX_BYTES: u64 = 4096;
+
+/// Size of the read buffer used for full-file hashing.
+const READ_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Groups regular files by exact size, keeping only sizes shared by at least two files.
 ///
@@ -157,6 +163,198 @@ fn filter_by_prefix(
         .collect()
 }
 
+/// Hashes the entire contents of `path` and verifies it still has `expected_size` bytes.
+///
+/// Hashing stops as soon as the file turns out to be longer than recorded;
+/// shorter files are caught at end of file. Either way the file is reported
+/// as changed instead of producing a hash of partial content.
+fn hash_full(path: &Path, expected_size: u64) -> Result<blake3::Hash, CandidateError> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
+    let mut buffer = vec![0u8; READ_BUFFER_BYTES];
+    let mut hasher = blake3::Hasher::new();
+    let mut read_total: u64 = 0;
+
+    loop {
+        let bytes_read = reader.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        read_total += bytes_read as u64;
+        if read_total > expected_size {
+            return Err(CandidateError::Changed { expected_size });
+        }
+        hasher.update(&buffer[..bytes_read]);
+    }
+
+    if read_total != expected_size {
+        return Err(CandidateError::Changed { expected_size });
+    }
+    Ok(hasher.finalize())
+}
+
+/// A file that needs its full content hashed in the third stage.
+struct FullCandidate {
+    /// Size recorded during the walk, in bytes.
+    size: u64,
+    /// Path of the candidate.
+    path: PathBuf,
+}
+
+/// Third stage: hashes remaining candidates in full, in parallel.
+///
+/// Prefix groups that already hold the full-file hash (small files) are passed
+/// through without touching the disk again. Returns `((size, full hash), files)`
+/// for buckets with at least two members, sorted by path.
+fn verify_full(
+    prefix_groups: Vec<PrefixGroup>,
+    skipped: &mut Vec<SkippedEntry>,
+) -> Vec<((u64, blake3::Hash), Vec<PathBuf>)> {
+    let mut groups: BTreeMap<(u64, [u8; 32]), Vec<PathBuf>> = BTreeMap::new();
+    let mut candidates: Vec<FullCandidate> = Vec::new();
+
+    for group in prefix_groups {
+        if group.already_full {
+            groups.insert((group.size, *group.hash.as_bytes()), group.files);
+        } else {
+            candidates.extend(
+                group
+                    .files
+                    .into_iter()
+                    .map(|path| FullCandidate { size: group.size, path }),
+            );
+        }
+    }
+
+    let hashed: Vec<(u64, PathBuf, Result<blake3::Hash, CandidateError>)> = candidates
+        .into_par_iter()
+        .map(|candidate| {
+            let result = hash_full(&candidate.path, candidate.size);
+            (candidate.size, candidate.path, result)
+        })
+        .collect();
+
+    for (size, path, result) in hashed {
+        match result {
+            Ok(hash) => groups
+                .entry((size, *hash.as_bytes()))
+                .or_default()
+                .push(path),
+            Err(error) => skipped.push(error.into_skipped(path)),
+        }
+    }
+
+    groups
+        .into_iter()
+        .filter(|(_, files)| files.len() > 1)
+        .map(|((size, hash), files)| ((size, blake3::Hash::from_bytes(hash)), files))
+        .collect()
+}
+
+/// One group of files with identical content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DuplicateGroup {
+    /// Size of each copy in bytes.
+    pub size: u64,
+    /// Full BLAKE3 hash of the content, lowercase hex.
+    pub hash: String,
+    /// Paths of all copies, sorted.
+    #[serde(serialize_with = "path_serde::serialize_vec")]
+    pub files: Vec<PathBuf>,
+    /// Space freed by keeping one copy, in bytes.
+    pub reclaimable: u64,
+}
+
+/// Result of a `dupes` scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DupesReport {
+    /// Normalized scan root.
+    #[serde(serialize_with = "path_serde::serialize")]
+    pub root: PathBuf,
+    /// Minimum file size that was considered, in bytes.
+    pub min_size: u64,
+    /// Number of regular files found by the walk.
+    pub files_scanned: usize,
+    /// Duplicate groups, sorted by reclaimable space descending.
+    pub groups: Vec<DuplicateGroup>,
+    /// Total space that redundant copies occupy, in bytes.
+    pub total_reclaimable: u64,
+    /// Number of redundant copies (every copy beyond the first in its group).
+    pub redundant_files: usize,
+    /// Items that could not be counted or read.
+    pub skipped: Vec<SkippedEntry>,
+}
+
+/// Options for a `dupes` scan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DupesOptions {
+    /// Include hidden entries (names starting with a dot).
+    pub include_hidden: bool,
+    /// Ignore files smaller than this many bytes.
+    pub min_size: u64,
+}
+
+/// Scans `root` for duplicate files.
+///
+/// Only an invalid root is an error; files that cannot be read or change
+/// during the scan end up in [`DupesReport::skipped`].
+pub fn build_report(root: &Path, options: &DupesOptions) -> Result<DupesReport, Error> {
+    scan::validate_root(root)?;
+    let walk = scan::walk(
+        root,
+        WalkOptions {
+            include_hidden: options.include_hidden,
+        },
+    );
+    Ok(report_from_walk(walk, options.min_size))
+}
+
+/// Runs the funnel over a finished walk.
+fn report_from_walk(walk: scan::WalkOutput, min_size: u64) -> DupesReport {
+    let files_scanned = walk
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::File)
+        .count();
+    let mut skipped = walk.skipped;
+
+    let size_groups = group_by_size(&walk.entries, min_size);
+    let prefix_groups = filter_by_prefix(size_groups, &mut skipped);
+    let full_groups = verify_full(prefix_groups, &mut skipped);
+
+    let mut groups: Vec<DuplicateGroup> = full_groups
+        .into_iter()
+        .map(|((size, hash), files)| DuplicateGroup {
+            size,
+            hash: hash.to_hex().to_string(),
+            reclaimable: size.saturating_mul(files.len() as u64 - 1),
+            files,
+        })
+        .collect();
+
+    // Heaviest reclaimable space first; ties broken by file size, then hash.
+    groups.sort_by(|a, b| {
+        b.reclaimable
+            .cmp(&a.reclaimable)
+            .then_with(|| b.size.cmp(&a.size))
+            .then_with(|| a.hash.cmp(&b.hash))
+    });
+
+    let total_reclaimable = groups.iter().map(|group| group.reclaimable).sum();
+    let redundant_files = groups.iter().map(|group| group.files.len() - 1).sum();
+    skipped.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.reason.cmp(&b.reason)));
+
+    DupesReport {
+        root: walk.root,
+        min_size,
+        files_scanned,
+        groups,
+        total_reclaimable,
+        redundant_files,
+        skipped,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
@@ -172,13 +370,17 @@ mod tests {
         }
     }
 
-    fn file_entry(path: &str, size: u64) -> WalkEntry {
+    fn file_at(path: &Path, size: u64) -> WalkEntry {
         WalkEntry {
-            path: PathBuf::from(path),
+            path: path.to_path_buf(),
             size,
             depth: 1,
             kind: EntryKind::File,
         }
+    }
+
+    fn file_entry(path: &str, size: u64) -> WalkEntry {
+        file_at(Path::new(path), size)
     }
 
     #[test]
@@ -371,5 +573,262 @@ mod tests {
             "unexpected reason: {}",
             skipped[0].reason
         );
+    }
+
+    #[test]
+    fn hash_full_hashes_every_byte_and_verifies_size() {
+        let dir = tempdir().unwrap();
+        let content = bytes_with_tail(5000, 0xAB, 0);
+        let a = write_file(dir.path(), "a.bin", &content);
+        let b = write_file(dir.path(), "b.bin", &bytes_with_tail(5000, 0xAB, 1));
+        // Larger than the 64 KiB read buffer so the loop runs several times.
+        let large_content = bytes_with_tail(READ_BUFFER_BYTES * 2 + 17, 0x42, 9);
+        let large = write_file(dir.path(), "large.bin", &large_content);
+
+        let hash_a = hash_full(&a, 5000).unwrap();
+        assert_eq!(hash_a, blake3::hash(&content));
+        assert_ne!(hash_a, hash_full(&b, 5000).unwrap());
+        assert_eq!(
+            hash_full(&large, large_content.len() as u64).unwrap(),
+            blake3::hash(&large_content)
+        );
+
+        for wrong_size in [4999, 5001, 10] {
+            match hash_full(&a, wrong_size) {
+                Err(CandidateError::Changed { expected_size }) => {
+                    assert_eq!(expected_size, wrong_size);
+                }
+                other => panic!("expected Changed for size {wrong_size}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn verify_full_reuses_hashes_of_files_that_fit_in_the_prefix() {
+        let hash = blake3::hash(b"small");
+        let group = PrefixGroup {
+            size: 5,
+            hash,
+            already_full: true,
+            files: vec![PathBuf::from("ghost/a"), PathBuf::from("ghost/b")],
+        };
+
+        let mut skipped = Vec::new();
+        let groups = verify_full(vec![group], &mut skipped);
+
+        assert!(skipped.is_empty());
+        assert_eq!(
+            groups,
+            vec![(
+                (5, hash),
+                vec![PathBuf::from("ghost/a"), PathBuf::from("ghost/b")]
+            )]
+        );
+    }
+
+    #[test]
+    fn verify_full_rejects_large_files_that_only_share_a_prefix() {
+        let dir = tempdir().unwrap();
+        let a = write_file(dir.path(), "a.bin", &bytes_with_tail(5000, 0xAB, 0));
+        let b = write_file(dir.path(), "b.bin", &bytes_with_tail(5000, 0xAB, 1));
+
+        let mut size_groups = BTreeMap::new();
+        size_groups.insert(5000, vec![a, b]);
+        let mut skipped = Vec::new();
+        let prefix_groups = filter_by_prefix(size_groups, &mut skipped);
+        assert_eq!(prefix_groups.len(), 1);
+
+        let groups = verify_full(prefix_groups, &mut skipped);
+
+        assert!(groups.is_empty());
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn verify_full_records_files_that_vanish_before_hashing() {
+        let dir = tempdir().unwrap();
+        let existing = write_file(dir.path(), "existing.bin", &bytes_with_tail(5000, 0xAB, 0));
+        let missing = dir.path().join("missing.bin");
+        let group = PrefixGroup {
+            size: 5000,
+            hash: blake3::hash(&vec![0xAB; 4096]),
+            already_full: false,
+            files: vec![existing, missing.clone()],
+        };
+
+        let mut skipped = Vec::new();
+        let groups = verify_full(vec![group], &mut skipped);
+
+        assert!(groups.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].path, missing);
+        assert!(skipped[0].reason.starts_with("io error:"));
+    }
+
+    #[test]
+    fn report_groups_identical_files_and_counts_reclaimable_space() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let content = bytes_with_tail(6000, 0x5A, 7);
+        let big1 = write_file(root, "a/one.bin", &content);
+        let big2 = write_file(root, "b/two.bin", &content);
+        let big3 = write_file(root, "c/three.bin", &content);
+        let different = write_file(root, "d/other.bin", &bytes_with_tail(6000, 0x5A, 8));
+        let small1 = write_file(root, "e/small1.bin", &[9u8; 100]);
+        let small2 = write_file(root, "f/small2.bin", &[9u8; 100]);
+
+        let report = report_from_walk(scan::walk(root, WalkOptions::default()), 1);
+
+        assert_eq!(report.root, root);
+        assert_eq!(report.min_size, 1);
+        assert_eq!(report.files_scanned, 6);
+        assert!(report.skipped.is_empty());
+        assert_eq!(report.groups.len(), 2);
+        assert_eq!(report.redundant_files, 3);
+        assert_eq!(report.total_reclaimable, 12_100);
+
+        let big = &report.groups[0];
+        assert_eq!(big.size, 6000);
+        assert_eq!(big.hash, blake3::hash(&content).to_hex().as_str());
+        assert_eq!(big.files, vec![big1, big2, big3]);
+        assert_eq!(big.reclaimable, 12_000);
+        assert!(!big.files.contains(&different));
+
+        let small = &report.groups[1];
+        assert_eq!(small.size, 100);
+        assert_eq!(small.hash, blake3::hash(&[9u8; 100]).to_hex().as_str());
+        assert_eq!(small.files, vec![small1, small2]);
+        assert_eq!(small.reclaimable, 100);
+    }
+
+    #[test]
+    fn report_applies_the_minimum_size_threshold() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root, "a/one.bin", &bytes_with_tail(6000, 0x5A, 7));
+        write_file(root, "b/two.bin", &bytes_with_tail(6000, 0x5A, 7));
+        write_file(root, "e/small1.bin", &[9u8; 100]);
+        write_file(root, "f/small2.bin", &[9u8; 100]);
+
+        let report = report_from_walk(scan::walk(root, WalkOptions::default()), 1000);
+
+        assert_eq!(report.min_size, 1000);
+        assert_eq!(report.files_scanned, 4);
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.groups[0].size, 6000);
+        assert_eq!(report.total_reclaimable, 6000);
+        assert_eq!(report.redundant_files, 1);
+    }
+
+    #[test]
+    fn report_includes_empty_files_only_when_minimum_size_is_zero() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let empty1 = write_file(root, "empty1.bin", b"");
+        let empty2 = write_file(root, "empty2.bin", b"");
+
+        let default_report = report_from_walk(scan::walk(root, WalkOptions::default()), 1);
+        assert!(default_report.groups.is_empty());
+        assert_eq!(default_report.total_reclaimable, 0);
+        assert_eq!(default_report.redundant_files, 0);
+
+        let zero_report = report_from_walk(scan::walk(root, WalkOptions::default()), 0);
+        assert_eq!(zero_report.groups.len(), 1);
+        let group = &zero_report.groups[0];
+        assert_eq!(group.size, 0);
+        assert_eq!(group.reclaimable, 0);
+        assert_eq!(group.files, vec![empty1, empty2]);
+        assert_eq!(zero_report.redundant_files, 1);
+        assert_eq!(zero_report.total_reclaimable, 0);
+    }
+
+    #[test]
+    fn report_records_files_that_changed_size_after_the_walk() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        // Walked as 11 bytes but only 10 bytes are on disk: stage 2 notices.
+        let shrunk_a = write_file(root, "shrunk_a.bin", &[1u8; 10]);
+        let shrunk_b = write_file(root, "shrunk_b.bin", &[1u8; 10]);
+        // Walked as 5000 bytes but 5001 bytes are on disk: stage 3 notices.
+        let grown_a = write_file(root, "grown_a.bin", &bytes_with_tail(5001, 0x77, 2));
+        let grown_b = write_file(root, "grown_b.bin", &bytes_with_tail(5001, 0x77, 2));
+
+        let walk = scan::WalkOutput {
+            root: root.to_path_buf(),
+            entries: vec![
+                file_at(&shrunk_a, 11),
+                file_at(&shrunk_b, 11),
+                file_at(&grown_a, 5000),
+                file_at(&grown_b, 5000),
+            ],
+            skipped: Vec::new(),
+        };
+
+        let report = report_from_walk(walk, 1);
+
+        assert!(report.groups.is_empty());
+        assert_eq!(report.total_reclaimable, 0);
+        assert_eq!(report.redundant_files, 0);
+        assert_eq!(report.files_scanned, 4);
+
+        let skipped: Vec<_> = report
+            .skipped
+            .iter()
+            .map(|s| (s.path.clone(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            vec![
+                (
+                    grown_a,
+                    "file changed during scan (size was 5000 bytes)"
+                ),
+                (
+                    grown_b,
+                    "file changed during scan (size was 5000 bytes)"
+                ),
+                (shrunk_a, "file changed during scan (size was 11 bytes)"),
+                (shrunk_b, "file changed during scan (size was 11 bytes)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_report_scans_a_real_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let big_a = write_file(root, "a/one.bin", &bytes_with_tail(6000, 0x5A, 7));
+        let big_b = write_file(root, "b/two.bin", &bytes_with_tail(6000, 0x5A, 7));
+        write_file(root, "c/small1.bin", &[9u8; 100]);
+        write_file(root, "c/small2.bin", &[9u8; 100]);
+        // Same size as the big pair but a different tail.
+        write_file(root, "d/unique.bin", &bytes_with_tail(6000, 0x5A, 8));
+        // Same prefix as each other, different tails.
+        write_file(root, "e/partial-a.bin", &bytes_with_tail(5000, 0x31, 1));
+        write_file(root, "e/partial-b.bin", &bytes_with_tail(5000, 0x31, 2));
+
+        let options = DupesOptions {
+            include_hidden: false,
+            min_size: 1,
+        };
+        let report = build_report(root, &options).unwrap();
+
+        assert_eq!(report.root, root);
+        assert_eq!(report.min_size, 1);
+        assert_eq!(report.files_scanned, 7);
+        assert!(report.skipped.is_empty());
+        assert_eq!(report.groups.len(), 2);
+        assert_eq!(report.groups[0].size, 6000);
+        assert_eq!(report.groups[0].files, vec![big_a, big_b]);
+        assert_eq!(report.groups[1].size, 100);
+        assert_eq!(report.total_reclaimable, 6100);
+        assert_eq!(report.redundant_files, 2);
+    }
+
+    #[test]
+    fn build_report_rejects_a_missing_root() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("nope");
+        assert!(build_report(&missing, &DupesOptions::default()).is_err());
     }
 }
