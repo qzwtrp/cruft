@@ -6,4 +6,5 @@
 pub mod cli;
 pub mod error;
 pub mod path_serde;
+pub mod scan;
 pub mod units;
