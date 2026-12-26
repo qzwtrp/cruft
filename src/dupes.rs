@@ -24,6 +24,7 @@ use serde::Serialize;
 use crate::error::Error;
 use crate::path_serde;
 use crate::scan::{self, EntryKind, SkippedEntry, WalkEntry, WalkOptions};
+use crate::units::{count_label, format_bytes};
 
 /// Number of leading bytes compared in the second stage (4 KiB).
 ///
@@ -353,6 +354,103 @@ fn report_from_walk(walk: scan::WalkOutput, min_size: u64) -> DupesReport {
         redundant_files,
         skipped,
     }
+}
+
+/// Renders the duplicate report as a plain-text table with human-readable sizes.
+///
+/// The first line summarizes the scan. Each group then lists its files in a
+/// `GROUP  COPIES  SIZE EACH  RECLAIMABLE  FILES` table, with the shared
+/// columns printed on the group's first row and paths continuing below.
+pub fn render_table(report: &DupesReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Scanning {}: {}, {}, {} reclaimable",
+        report.root.display(),
+        count_label(report.groups.len(), "duplicate group", "duplicate groups"),
+        count_label(report.redundant_files, "redundant file", "redundant files"),
+        format_bytes(report.total_reclaimable)
+    );
+
+    if report.groups.is_empty() {
+        out.push_str("\nNo duplicate files found.\n");
+        return out;
+    }
+
+    let size_labels: Vec<String> = report
+        .groups
+        .iter()
+        .map(|group| format_bytes(group.size))
+        .collect();
+    let reclaim_labels: Vec<String> = report
+        .groups
+        .iter()
+        .map(|group| format_bytes(group.reclaimable))
+        .collect();
+
+    let group_width = report.groups.len().to_string().len().max("GROUP".len());
+    let copy_width = report
+        .groups
+        .iter()
+        .map(|group| group.files.len().to_string().len())
+        .max()
+        .unwrap_or(0)
+        .max("COPIES".len());
+    let size_width = size_labels
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max("SIZE EACH".len());
+    let reclaim_width = reclaim_labels
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max("RECLAIMABLE".len());
+
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "{:<group_width$}  {:>copy_width$}  {:>size_width$}  {:>reclaim_width$}  FILES",
+        "GROUP", "COPIES", "SIZE EACH", "RECLAIMABLE"
+    );
+
+    for (index, ((group, size), reclaim)) in report
+        .groups
+        .iter()
+        .zip(&size_labels)
+        .zip(&reclaim_labels)
+        .enumerate()
+    {
+        for (copy_index, file) in group.files.iter().enumerate() {
+            if copy_index == 0 {
+                let _ = writeln!(
+                    out,
+                    "{:<group_width$}  {:>copy_width$}  {:>size_width$}  {:>reclaim_width$}  {}",
+                    index + 1,
+                    group.files.len(),
+                    size,
+                    reclaim,
+                    file.display()
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{:<group_width$}  {:>copy_width$}  {:>size_width$}  {:>reclaim_width$}  {}",
+                    "",
+                    "",
+                    "",
+                    "",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -830,5 +928,97 @@ mod tests {
         let dir = tempdir().unwrap();
         let missing = dir.path().join("nope");
         assert!(build_report(&missing, &DupesOptions::default()).is_err());
+    }
+
+    fn group(size: u64, files: &[&str]) -> DuplicateGroup {
+        DuplicateGroup {
+            size,
+            hash: "a".repeat(64),
+            files: files.iter().map(PathBuf::from).collect(),
+            reclaimable: size * (files.len() as u64 - 1),
+        }
+    }
+
+    #[test]
+    fn render_table_prints_summary_header_and_group_rows() {
+        let report = DupesReport {
+            root: PathBuf::from("root"),
+            min_size: 1,
+            files_scanned: 5,
+            groups: vec![group(2048, &["root/a.bin", "root/b.bin"])],
+            total_reclaimable: 2048,
+            redundant_files: 1,
+            skipped: Vec::new(),
+        };
+
+        let table = render_table(&report);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(
+            lines[0],
+            "Scanning root: 1 duplicate group, 1 redundant file, 2.00 KiB reclaimable"
+        );
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[2], "GROUP  COPIES  SIZE EACH  RECLAIMABLE  FILES");
+        assert_eq!(
+            lines[3],
+            "1           2   2.00 KiB     2.00 KiB  root/a.bin"
+        );
+        assert_eq!(lines[4], format!("{:39}root/b.bin", ""));
+        assert_eq!(lines.len(), 5);
+    }
+
+    #[test]
+    fn render_table_aligns_columns_across_groups() {
+        let report = DupesReport {
+            root: PathBuf::from("root"),
+            min_size: 1,
+            files_scanned: 8,
+            groups: vec![
+                group(3 * 1024 * 1024, &["root/a.mkv", "root/b.mkv", "root/c.mkv"]),
+                group(2048, &["root/x.bin", "root/y.bin"]),
+            ],
+            total_reclaimable: 6 * 1024 * 1024 + 2048,
+            redundant_files: 3,
+            skipped: Vec::new(),
+        };
+
+        let table = render_table(&report);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(
+            lines[0],
+            "Scanning root: 2 duplicate groups, 3 redundant files, 6.00 MiB reclaimable"
+        );
+        assert_eq!(lines[2], "GROUP  COPIES  SIZE EACH  RECLAIMABLE  FILES");
+        assert_eq!(
+            lines[3],
+            "1           3   3.00 MiB     6.00 MiB  root/a.mkv"
+        );
+        assert_eq!(lines[4], format!("{:39}root/b.mkv", ""));
+        assert_eq!(lines[5], format!("{:39}root/c.mkv", ""));
+        assert_eq!(
+            lines[6],
+            "2           2   2.00 KiB     2.00 KiB  root/x.bin"
+        );
+        assert_eq!(lines[7], format!("{:39}root/y.bin", ""));
+        assert_eq!(lines.len(), 8);
+    }
+
+    #[test]
+    fn render_table_reports_when_no_duplicates_exist() {
+        let report = DupesReport {
+            root: PathBuf::from("root"),
+            min_size: 1,
+            files_scanned: 3,
+            groups: Vec::new(),
+            total_reclaimable: 0,
+            redundant_files: 0,
+            skipped: Vec::new(),
+        };
+
+        assert_eq!(
+            render_table(&report),
+            "Scanning root: 0 duplicate groups, 0 redundant files, 0 B reclaimable\n\n\
+             No duplicate files found.\n"
+        );
     }
 }
