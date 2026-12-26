@@ -63,6 +63,9 @@ pub struct WalkOutput {
 pub struct WalkOptions {
     /// Include hidden entries (names starting with a dot).
     pub include_hidden: bool,
+    /// Maximum depth to descend; `None` walks the whole tree. The root is at
+    /// depth `0` and its direct children at depth `1`.
+    pub max_depth: Option<usize>,
 }
 
 /// Collapses redundant separators, `.` segments and trailing slashes in a scan root.
@@ -109,9 +112,12 @@ pub fn walk(root: &Path, options: WalkOptions) -> WalkOutput {
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
 
-    let walker = WalkDir::new(&root)
+    let mut walker = WalkDir::new(&root)
         .skip_hidden(!options.include_hidden)
         .follow_links(false);
+    if let Some(max_depth) = options.max_depth {
+        walker = walker.max_depth(max_depth);
+    }
 
     for result in walker {
         match result {
@@ -332,6 +338,7 @@ mod tests {
             root,
             WalkOptions {
                 include_hidden: true,
+                ..WalkOptions::default()
             },
         );
         let mut paths: Vec<_> = with_hidden.entries.iter().map(|e| e.path.clone()).collect();
@@ -344,6 +351,59 @@ mod tests {
                 root.join(".git"),
                 root.join(".git").join("config"),
                 root.join("visible.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn walk_respects_the_maximum_depth() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("sub").join("deep")).unwrap();
+        write_file(&root.join("top.txt"), b"top");
+        write_file(&root.join("sub").join("mid.txt"), b"mid");
+        write_file(&root.join("sub").join("deep").join("low.txt"), b"low");
+
+        let paths_at = |max_depth: usize| -> Vec<PathBuf> {
+            let mut paths: Vec<PathBuf> = walk(
+                root,
+                WalkOptions {
+                    max_depth: Some(max_depth),
+                    ..WalkOptions::default()
+                },
+            )
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+            paths.sort();
+            paths
+        };
+
+        assert_eq!(paths_at(0), vec![root.to_path_buf()]);
+        assert_eq!(
+            paths_at(1),
+            vec![root.to_path_buf(), root.join("sub"), root.join("top.txt")]
+        );
+        assert_eq!(
+            paths_at(2),
+            vec![
+                root.to_path_buf(),
+                root.join("sub"),
+                root.join("sub").join("deep"),
+                root.join("sub").join("mid.txt"),
+                root.join("top.txt"),
+            ]
+        );
+        assert_eq!(
+            paths_at(3),
+            vec![
+                root.to_path_buf(),
+                root.join("sub"),
+                root.join("sub").join("deep"),
+                root.join("sub").join("deep").join("low.txt"),
+                root.join("sub").join("mid.txt"),
+                root.join("top.txt"),
             ]
         );
     }

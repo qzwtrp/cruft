@@ -306,6 +306,7 @@ pub fn build_report(root: &Path, options: &DupesOptions) -> Result<DupesReport, 
         root,
         WalkOptions {
             include_hidden: options.include_hidden,
+            max_depth: None,
         },
     );
     Ok(report_from_walk(walk, options.min_size))

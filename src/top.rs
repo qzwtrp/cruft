@@ -93,6 +93,8 @@ pub fn build_report(root: &Path, options: &TopOptions) -> Result<TopReport, Erro
         root,
         WalkOptions {
             include_hidden: options.include_hidden,
+            // `top` always walks the whole tree; `--depth` only trims rows.
+            max_depth: None,
         },
     );
     Ok(report_from_walk(walk, options))
